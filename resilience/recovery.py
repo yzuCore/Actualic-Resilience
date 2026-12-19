@@ -147,8 +147,20 @@ def python_of(folder):
     return Path(sys.executable)
 
 
+# Actualic keeps runtime/actualic.sqlite3; older bots and other tools use .db or .sqlite.
+SUFFIXES = (".sqlite3", ".sqlite", ".db")
+
+
+def database_files(folder):
+    """The SQLite databases directly inside a folder, leaving out -wal, -shm and half-restored files."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in SUFFIXES)
+
+
 def databases(folder):
-    return sorted(p for p in (Path(folder) / "runtime").glob("*.db") if p.is_file())
+    return database_files(Path(folder) / "runtime")
 
 
 def back_up(folder, into):
@@ -180,7 +192,7 @@ def back_up(folder, into):
 
 def check_backup(folder):
     """Open every database in a backup and check it. A backup nobody has opened is only a hope."""
-    found = sorted(Path(folder).glob("*.db"))
+    found = database_files(folder)
     if not found:
         raise Failed("That backup is empty.")
     tables = 0
@@ -207,7 +219,7 @@ def restore(folder, backup, into, running):
     before = back_up(folder, into) if databases(folder) else None
     runtime = Path(folder) / "runtime"
     runtime.mkdir(exist_ok=True)
-    for path in sorted(Path(backup).glob("*.db")):
+    for path in database_files(backup):
         waiting = runtime / (path.name + ".restoring")
         with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(waiting)) as copy:
             source.backup(copy)

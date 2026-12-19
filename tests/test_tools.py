@@ -116,6 +116,18 @@ class BackupTests(StoreCase):
             made = recovery.back_up(self.bot, self.kept)
         self.assertEqual(self.read(made / "actualic.db"), "saved in the log")
 
+    def test_actualics_sqlite3_database_is_backed_up_and_restored(self):
+        self.path.unlink()
+        self.path = self.bot / "runtime" / "actualic.sqlite3"
+        self.write("real name")
+        (self.bot / "runtime" / "actualic.sqlite3-wal").write_bytes(b"")
+        made = recovery.back_up(self.bot, self.kept)
+        self.assertEqual([p.name for p in recovery.database_files(made)], ["actualic.sqlite3"])
+        self.assertEqual(recovery.check_backup(made)[0], 1)
+        self.write("changed")
+        recovery.restore(self.bot, made, self.kept, running=False)
+        self.assertEqual(self.read(), "real name")
+
     def test_a_folder_bot_restarts_through_its_own_commands(self):
         call = Mock(return_value=SimpleNamespace(returncode=0, stdout=b"done"))
         FolderTools({"bot": self.bot}, self.kept, run=call).run("bot", "restart")
