@@ -71,6 +71,12 @@ def size(count):
     return f"{count / 1e9:.1f} GB" if count >= 1e9 else f"{count / 1e6:.0f} MB"
 
 
+def beating(bot, within=15):
+    """Whether the bot's last heartbeat is recent. Zero seconds ago is as fresh as it gets, not missing."""
+    age = bot.get("heartbeat_age")
+    return age is not None and age < within
+
+
 def bot_health(bot, limits=LIMITS):
     health = Health()
     service, age = bot.get("service"), bot.get("heartbeat_age")

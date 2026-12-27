@@ -135,7 +135,11 @@ class FolderTools:
             made = back_up(self.folders[bot], self.backups)
             return f"Saved and checked {made.name}."
         if key == "restart":
-            return "\n".join((self.command(bot, "stop"), self.command(bot, "start")))
+            said = self.command(bot, "stop")
+            undo_unfinished(self.folders[bot])
+            return "\n".join((said, self.command(bot, "start")))
+        if key == "start":
+            undo_unfinished(self.folders[bot])
         return self.command(bot, key)
 
 
@@ -211,22 +215,90 @@ def backups_in(folder):
     return sorted((p for p in Path(folder).glob("2*") if p.is_dir()), reverse=True) if Path(folder).is_dir() else []
 
 
+# A restore moves the current files aside, puts the new ones in place, then removes the ones it moved. This note
+# exists only in between, so a restore that was cut off, even by a power cut, can be put back exactly.
+UNFINISHED, ASIDE, STAGED = "restore.unfinished", ".before-restore", ".restoring"
+PARTS = ("", "-wal", "-shm")  # The old write-ahead log belongs to the old database and moves with it.
+
+
+def undo_unfinished(folder):
+    """Put back what a restore that was cut off had moved. Returns whether there was one. The bot must be stopped."""
+    runtime = Path(folder) / "runtime"
+    note = runtime / UNFINISHED
+    try:
+        existed = json.loads(note.read_text(encoding="utf-8"))
+        if not isinstance(existed, dict) or any(Path(name).name != name or not name.lower().endswith(SUFFIXES) for name in existed):
+            raise ValueError
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        raise Failed(f"An earlier restore didn't finish and its note can't be read. Its files are in {runtime}, ending {ASIDE}.") from None
+    try:
+        for name, was_there in existed.items():
+            if not was_there:
+                (runtime / name).unlink(missing_ok=True)
+            for part in PARTS:
+                if (runtime / (name + part + ASIDE)).exists():
+                    os.replace(runtime / (name + part + ASIDE), runtime / (name + part))
+        note.unlink()
+    except OSError as error:
+        raise Failed(f"A restore stopped half way and couldn't be undone yet ({type(error).__name__}). Leave the bot stopped, "
+                     "close anything using its database, then try again.") from None
+    return True
+
+
+def write_note(path, value):
+    with open(path, "w", encoding="utf-8") as note:
+        json.dump(value, note)
+        note.flush()
+        os.fsync(note.fileno())
+
+
 def restore(folder, backup, into, running):
-    """Put a checked backup back. The bot must be stopped, and what's there now is backed up first."""
+    """Put a checked backup back: every database in it, or none. The bot must be stopped, and what's there now
+    is backed up first."""
     if running:
         raise Failed("Stop the bot first. Restoring under a running bot would damage its database.")
+    undo_unfinished(folder)
     check_backup(backup)
     before = back_up(folder, into) if databases(folder) else None
     runtime = Path(folder) / "runtime"
     runtime.mkdir(exist_ok=True)
-    for path in database_files(backup):
-        waiting = runtime / (path.name + ".restoring")
-        with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(waiting)) as copy:
-            source.backup(copy)
-        # The old write-ahead log belongs to the old database and must not be applied to this one.
-        for tail in ("-wal", "-shm"):
-            (runtime / (path.name + tail)).unlink(missing_ok=True)
-        os.replace(waiting, runtime / path.name)
+    names = [path.name for path in database_files(backup)]
+
+    def clear(ending):
+        for name in names:
+            for part in PARTS:
+                (runtime / (name + part + ending if ending == ASIDE else name + ending + part)).unlink(missing_ok=True)
+
+    try:
+        clear(ASIDE)  # Left by a restore that finished but couldn't tidy up.
+        clear(STAGED)
+        for name in names:
+            with closing(sqlite3.connect(Path(backup) / name)) as source, closing(sqlite3.connect(runtime / (name + STAGED))) as copy:
+                source.backup(copy)
+                if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise Failed(f"The copy of {name} was damaged.")
+        write_note(runtime / (UNFINISHED + ".new"), {name: (runtime / name).exists() for name in names})
+        os.replace(runtime / (UNFINISHED + ".new"), runtime / UNFINISHED)
+        for name in names:
+            for part in PARTS:
+                if (runtime / (name + part)).exists():
+                    os.replace(runtime / (name + part), runtime / (name + part + ASIDE))
+            os.replace(runtime / (name + STAGED), runtime / name)
+        (runtime / UNFINISHED).unlink()  # From here on, the restore has happened.
+    except (sqlite3.Error, OSError, Failed) as error:
+        undo_unfinished(folder)
+        try:
+            clear(STAGED)
+            (runtime / (UNFINISHED + ".new")).unlink(missing_ok=True)
+        except OSError:
+            pass  # Spare copies only. The next restore clears them.
+        raise Failed(f"The restore didn't work, so the bot's databases are as they were ({type(error).__name__}).") from None
+    try:
+        clear(ASIDE)
+    except OSError:
+        pass  # They're also in the backup made above, and the next restore clears them.
     return before
 
 
@@ -239,7 +311,7 @@ def verify(watcher, bot, expects, timeout=90, pause=5, sleep=time.sleep, clock=t
         watcher.once()
         health = watcher.health.get(bot)
         found = (watcher.reading.get("bots") or {}).get(bot) or {}
-        if expects == "running" and found.get("service") == "active" and found.get("ready") and (found.get("heartbeat_age") or 999) < 15:
+        if expects == "running" and found.get("service") == "active" and found.get("ready") and engine.beating(found):
             return True, "Checked: it's running and connected to Discord."
         if expects == "stopped" and found and found.get("service") not in ("active", "activating"):
             return True, "Checked: it has stopped."

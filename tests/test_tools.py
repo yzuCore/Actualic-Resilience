@@ -1,15 +1,16 @@
 """Recovery tools and the setup wizard, against pretend servers and a throwaway bot folder."""
 
 from contextlib import closing
+import os
 import socket
 import sqlite3
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
 from dotenv import dotenv_values
 
-from resilience import recovery, wizard
+from resilience import engine, recovery, wizard
 from resilience.recovery import Failed, FolderTools, ServerTools
 from resilience.wizard import Answers, Wrong
 from tests.support import StoreCase
@@ -59,6 +60,14 @@ class VerifyTests(StoreCase):
         waiting, back = {"service": "active", "ready": False}, {"service": "active", "ready": True, "heartbeat_age": 1}
         worked, _ = recovery.verify(self.watcher(waiting, waiting, back), "production", "running", sleep=lambda _: None)
         self.assertTrue(worked)
+
+    def test_a_heartbeat_this_instant_counts(self):
+        now = {"service": "active", "ready": True, "heartbeat_age": 0.0}
+        self.assertTrue(recovery.verify(self.watcher(now), "production", "running", sleep=lambda _: None)[0])
+        self.assertTrue(engine.beating({"heartbeat_age": 0}))
+        for bot in ({}, {"heartbeat_age": None}, {"heartbeat_age": 15}):
+            with self.subTest(bot=bot):
+                self.assertFalse(engine.beating(bot))
 
     def test_a_bot_that_stays_down_is_not_called_fixed(self):
         ticks = iter(range(0, 1000, 20))
@@ -127,6 +136,76 @@ class BackupTests(StoreCase):
         self.write("changed")
         recovery.restore(self.bot, made, self.kept, running=False)
         self.assertEqual(self.read(), "real name")
+
+    def two_databases(self):
+        """Both databases say 'first' in the backup and 'second' now."""
+        self.other = self.bot / "runtime" / "listening.sqlite3"
+        main = self.path
+        for value in ("first", "second"):
+            for self.path in (main, self.other):
+                self.write(value)
+            if value == "first":
+                made = recovery.back_up(self.bot, self.kept)
+        self.path = main
+        return made
+
+    def files(self):
+        return sorted(p.name for p in (self.bot / "runtime").iterdir())
+
+    def test_a_restore_that_fails_at_any_step_changes_nothing(self):
+        made = self.two_databases()
+        names, real, step = self.files(), os.replace, 0
+        while True:
+            step += 1
+            calls = []
+
+            def replace(source, target):
+                calls.append(source)
+                if len(calls) == step:
+                    raise PermissionError("in use")
+                real(source, target)
+
+            with self.subTest(step=step), patch.object(recovery.os, "replace", replace):
+                try:
+                    recovery.restore(self.bot, made, self.kept, running=False)
+                    break
+                except Failed as error:
+                    self.assertIn("as they were", str(error))
+            self.assertEqual((self.read(), self.read(self.other)), ("second", "second"))
+            self.assertEqual(self.files(), names)
+        self.assertEqual(step, 6)  # The note, then two moves for each database.
+        self.assertEqual((self.read(), self.read(self.other)), ("first", "first"))
+        self.assertEqual(self.files(), names)
+
+    def test_a_restore_cut_off_by_a_crash_is_undone_before_the_bot_starts(self):
+        for stop_at in range(1, 5):  # The note, two moves for one database, one for the new one.
+            with self.subTest(stop_at=stop_at):
+                made = self.two_databases()
+                (self.bot / "runtime" / "listening.sqlite3").unlink()  # Not there before this restore.
+                real, calls = os.replace, []
+
+                def replace(source, target):
+                    calls.append(source)
+                    if len(calls) == stop_at:
+                        raise KeyboardInterrupt  # Nothing gets to tidy up, as when the power goes.
+                    real(source, target)
+
+                with patch.object(recovery.os, "replace", replace), self.assertRaises(KeyboardInterrupt):
+                    recovery.restore(self.bot, made, self.kept, running=False)
+                call = Mock(return_value=SimpleNamespace(returncode=0, stdout=b"done"))
+                FolderTools({"bot": self.bot}, self.kept, run=call).run("bot", "start")
+                self.assertEqual(self.read(), "second")
+                self.assertFalse(self.other.exists())
+                recovery.restore(self.bot, made, self.kept, running=False)
+                self.assertEqual((self.read(), self.read(self.other)), ("first", "first"))
+                self.assertEqual(self.files(), ["actualic.db", "listening.sqlite3"])
+
+    def test_an_unreadable_restore_note_stops_the_bot_starting(self):
+        (self.bot / "runtime" / recovery.UNFINISHED).write_text('{"../elsewhere.db": false}', encoding="utf-8")
+        call = Mock()
+        with self.assertRaisesRegex(Failed, "didn't finish"):
+            FolderTools({"bot": self.bot}, self.kept, run=call).run("bot", "start")
+        call.assert_not_called()
 
     def test_a_folder_bot_restarts_through_its_own_commands(self):
         call = Mock(return_value=SimpleNamespace(returncode=0, stdout=b"done"))

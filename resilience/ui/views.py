@@ -696,12 +696,12 @@ class SetupView(View):
         self.app.call_from_thread(self.settle, words, "ok", on_to_next)
 
     def wait_for_bot(self):
-        from .. import probe
+        from .. import engine, probe
 
         end = time.monotonic() + 90
         while time.monotonic() < end:
             found = probe.bot(self.answers.folder)
-            if found.get("ready") and (found.get("heartbeat_age") or 99) < 15:
+            if found.get("ready") and engine.beating(found):
                 missing = wizard.check_servers(self.answers.values["DISCORD_TOKEN"]) if "DISCORD_TOKEN" in self.answers.values else []
                 if missing is None:
                     return "It's running and connected. It isn't in a server yet: use Invite the bot."
