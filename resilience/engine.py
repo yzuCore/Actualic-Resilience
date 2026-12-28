@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from statistics import median
 
 OK, PAUSED, UNKNOWN, DEGRADED, DOWN = "ok", "paused", "unknown", "degraded", "down"
+HEALING = 90  # seconds everything still counts as recovering after the last incident closes
 RANK = {OK: 0, PAUSED: 1, UNKNOWN: 2, DEGRADED: 3, DOWN: 4}
 
 LIMITS = {
@@ -166,6 +167,26 @@ def assess(reading, limits=LIMITS):
 
 def overall(health):
     return max((h.state for h in health.values()), key=RANK.get, default=UNKNOWN)
+
+
+def mood(health, open_parts=(), healed=None, repairing=False, late=False):
+    """How everything is doing at a glance: healthy, paused, degraded, critical, recovering, disconnected or waiting.
+
+    `open_parts` are incidents that haven't closed, `healed` is how many seconds ago the last one did, `repairing`
+    is whether a recovery tool is running, and `late` is whether readings have stopped arriving.
+    """
+    if not health:
+        return "waiting"
+    if late or any(f.key == "unreachable" for h in health.values() for f in h.findings):
+        return "disconnected"
+    state = overall(health)
+    if repairing:
+        return "recovering"
+    if state in (DEGRADED, DOWN):
+        return "critical" if state == DOWN else "degraded"
+    if open_parts or healed is not None and healed < HEALING:
+        return "recovering"
+    return "paused" if state == PAUSED else "healthy"
 
 
 def cause(name, health):

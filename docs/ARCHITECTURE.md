@@ -30,7 +30,8 @@
 | `wizard.py` | Setup for self-hosters. Each answer is tested before anything is written, and saving can be undone |
 | `remote.py` | Copies incidents from a watcher on the server, if there is one |
 | `web/server.py` | The web panel |
-| `ui/`, `art/` | The app, the boot sequence and the machine eye |
+| `ui/` | The app. `masthead.py` is the menu, `overview.py` the first screen, `views.py` the others, `graphs.py` the line graphs |
+| `ui/picture.py`, `art/` | The machine eye and its wires, and the boot sequence |
 
 ## Where problems are found
 
@@ -39,6 +40,14 @@ A service that isn't running, a heartbeat more than 30 seconds old, or a bot tha
 A cause is named only when the parts agree. If the database is slow while the server's disk is stalling, the server is blamed. If both bots lose Discord together, it's probably Discord or the network.
 
 Forecasts come from measured trends and only appear when the trend is steady enough to trust.
+
+## The eye's mood
+
+`engine.mood()` turns the states, any open incidents and the age of the last reading into one word. Everything that shows how things are, from the menu to the eye, uses that word, so they can't disagree. If readings stop arriving, the mood is **disconnected**, never healthy.
+
+`MOODS` in `ui/picture.py` says how each mood looks and moves. Nothing flashes more than three times a second, and `--calm` stops all of it.
+
+Graphs place each reading by its time. A stretch with no readings is dotted, not joined up. Latency and database graphs start at zero and never zoom in on a wobble.
 
 ## The web panel
 

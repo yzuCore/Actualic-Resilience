@@ -1,6 +1,7 @@
 """The parts of the control room. Each view has update(), called with new readings, and arrive(), when opened."""
 
 from functools import partial
+import textwrap
 import time
 import webbrowser
 
@@ -14,39 +15,35 @@ from textual.widgets.option_list import Option
 
 from .. import accounts, engine, recovery, wizard
 from ..sources import SimulatedSource
+from . import graphs
 from .picture import EyeView
-from .themes import PALETTES, STATE_COLOUR, STATE_MARK, STATE_WORD
-
-BARS = "▁▂▃▄▅▆▇█"
-
-
-def spark(values, width):
-    """A small graph of the latest values. Gaps show as dots, so a missing reading never looks like zero."""
-    values = values[-width:]
-    seen = [v for v in values if v is not None]
-    if not seen:
-        return ""
-    low, high = min(seen), max(seen)
-    span = high - low or 1
-    return "".join("·" if v is None else BARS[min(7, int((v - low) / span * 7.99))] if high > low else BARS[1] for v in values)
+from .themes import PALETTES, STATE_COLOUR, STATE_MARK
 
 
 def clock(at):
     return time.strftime("%H:%M" if time.time() - at < 72_000 else "%d %b %H:%M", time.localtime(at))
 
 
+def heading(widget, words):
+    """Name a section. The spaces keep its rule off the words."""
+    widget.border_title = f" {words} "
+
+
 class View(Vertical):
     DEFAULT_CSS = """
-    View { width: 1fr; height: 1fr; padding: 1 2; background: $background; }
-    View .panel { background: $surface; border: round $line; border-title-color: $accent; border-title-style: bold; border-subtitle-color: $dim;
-                  padding: 0 1; height: auto; }
-    View .fill { height: 1fr; }
-    View Label { color: $dim; }
-    View OptionList { background: $surface; border: round $line; border-title-color: $accent; color: $ink; }
-    View OptionList:focus { border: round $accent; }
+    View { width: 1fr; height: 1fr; padding: 0 2; background: $background; }
+    View .section { height: auto; border: none; border-top: solid $line; border-title-color: $accent; border-title-style: bold;
+                    border-title-align: left; border-subtitle-color: $dim; background: $background; padding: 0 2; scrollbar-size-vertical: 1; }
+    View OptionList.section { color: $ink; padding: 0; }
+    View OptionList.section:focus { border: none; border-top: solid $accent; background-tint: $foreground 0%; }
+    View OptionList > .option-list--option { padding: 0 2; }
     View OptionList > .option-list--option-highlighted { background: $panel; color: $accent; }
-    View OptionList:focus > .option-list--option-highlighted { background: $accent; color: $background; }
-    View .buttons { height: auto; }
+    View OptionList:focus > .option-list--option-highlighted { background: $line; color: $ink; text-style: bold; }
+    View .split { height: 1fr; }
+    View .beside { margin-left: 4; }
+    View .aside { height: 1fr; margin-top: 1; }
+    View Label { color: $dim; }
+    View .buttons { height: auto; margin-top: 1; }
     View .buttons Button { margin-right: 1; }
     View .said { color: $dim; height: auto; min-height: 1; margin-top: 1; }
     """
@@ -70,102 +67,46 @@ class View(Vertical):
         return Text(words, self.p[STATE_COLOUR[state]])
 
 
-class Tile(Static):
-    DEFAULT_CSS = """
-    Tile { height: auto; min-height: 5; background: $surface; border: round $line; border-title-color: $ink; border-title-style: bold;
-           padding: 0 1; margin-bottom: 1; }
-    Tile.down { border: heavy $error; } Tile.degraded { border: heavy $warning; }
-    """
+class Reading(VerticalScroll):
+    """Words with graphs among them, which are drawn again when the space for them changes."""
 
-    def show(self, name, health, reading, history, p, detail):
-        state = health.state if health else "unknown"
-        self.border_title = engine.label(name)
-        self.set_class(state == "down", "down")
-        self.set_class(state == "degraded", "degraded")
-        text = Text(no_wrap=True, overflow="ellipsis")
-        text.append(f"{STATE_MARK[state]} {STATE_WORD[state]}", f"bold {p[STATE_COLOUR[state]]}")
-        text.append(f"  {health.words() if health and state != 'ok' else ''}\n", p["text"])
-        width = max(8, self.size.width - 34)
-        if not detail:
-            self.update(text)
-            return
-        if name == "server":
-            host = reading.get("host") or {}
-            for title, total, free in (("memory", "memory_total", "memory_free"), ("disk", "disk_total", "disk_free")):
-                if host.get(total) and host.get(free) is not None:
-                    used = 1 - host[free] / host[total]
-                    room = max(6, min(24, self.size.width - 32))
-                    full = round(used * room)
-                    text.append(f"{title:<8}", p["dim"]).append("━" * full, p["warn"] if used > 0.9 else p["accent"]).append("━" * (room - full), p["line"])
-                    text.append(f" {engine.size(host[free])} free\n", p["dim"])
-        elif name in (reading.get("bots") or {}):
-            bot = reading["bots"][name]
-            rows = (("latency", "latency", lambda v: f"{v:.0f} ms"), ("memory", "memory", engine.size), ("database", "db_ms", lambda v: f"{v:.0f} ms"))
-            for title, key, words in rows:
-                # A stopped bot's last numbers are history, not how it is now.
-                if bot.get(key) is not None and bot.get("service") == "active":
-                    line = spark([(r["bots"].get(name) or {}).get(key) if r.get("reached") else None for r in history], width)
-                    text.append(f"{title:<9}", p["dim"]).append(f"{words(bot[key]):>8} ", p["text"]).append(line + "\n", p["accent"])
-            facts = [bot.get("version"), f"{bot['servers']} server{'' if bot['servers'] == 1 else 's'}" if bot.get("servers") is not None else None,
-                     f"up {engine.length(bot['running_for'])}" if bot.get("running_for") else None]
-            text.append(" · ".join(str(f) for f in facts if f), p["dim"])
-        elif name == "music" and reading.get("music"):
-            text.append("answering on its port" if reading["music"].get("answers") else "not answering", p["dim"])
-        text.rstrip()
-        self.update(text)
+    def on_resize(self, event):
+        if event.size.width != getattr(self, "wide", None):
+            self.wide = event.size.width
+            self.call_after_refresh(self.redraw)
+
+    def redraw(self):
+        view = next(one for one in self.ancestors if isinstance(one, View))
+        view.show(view.chosen())
 
 
-class OverviewView(View):
-    DEFAULT_CSS = """
-    OverviewView #left { width: 2fr; } OverviewView #right { width: 3fr; margin-left: 2; }
-    OverviewView #window { height: 3fr; min-height: 8; background: #0b0a0f; border: heavy #6e5e9c; border-title-color: #a996e6; border-title-style: bold; }
-    OverviewView #feed { height: 2fr; min-height: 5; margin-top: 1; }
-    """
+class Listed(OptionList):
+    """A list whose words are wrapped to fit, so it's filled again when its width changes."""
 
-    def compose(self):
-        with Horizontal():
-            with Vertical(id="left"):
-                with Vertical(id="window"):
-                    yield EyeView(self.app.motion, id="eye")
-                yield Static(id="feed", classes="panel")
-            with VerticalScroll(id="right", can_focus=False):
-                for name in ("server", *self.app.bots, "music"):
-                    yield Tile(id=f"tile-{name}")
-
-    def update(self):
-        reading, health = self.app.watcher.reading, self.app.watcher.health
-        if reading is None:
-            return
-        state = engine.overall(health)
-        self.query_one(EyeView).state = state
-        self.query_one("#window").border_title = f"WATCHING {self.app.source.label.upper()}"
-        history = self.app.store.readings(time.time() - 3 * 3600, most=80)
-        detail = self.me.can(accounts.SEE_HEALTH)
-        for name in ("server", *self.app.bots, "music"):
-            tile = self.query_one(f"#tile-{name}", Tile)
-            tile.display = name in health or name in self.app.checks
-            tile.show(name, health.get(name), reading, history, self.p, detail)
-        feed = Text(no_wrap=True, overflow="ellipsis")
-        for event in self.app.store.events(max(3, self.query_one("#feed").size.height)):
-            colour = {"opened": "bad", "changed": "warn", "closed": "ok"}.get(event["kind"], "dim")
-            feed.append(f"{clock(event['at']):<6} ", self.p["dim"]).append(f"{event['kind']:<8}", self.p[colour])
-            feed.append(f"{engine.label(event['component']) + ': ' if event['component'] else ''}{event['words']}\n", self.p["text"])
-        box = self.query_one("#feed", Static)
-        box.border_title = "Timeline"
-        box.update(feed if feed else Text("Nothing has gone wrong since Resilience started watching.", self.p["dim"]))
+    def on_resize(self, event):
+        if event.size.width != getattr(self, "wide", None):
+            self.wide = event.size.width
+            self.call_after_refresh(next(one for one in self.ancestors if isinstance(one, View)).update)
 
 
 class IncidentsView(View):
     DEFAULT_CSS = """
-    IncidentsView #list { width: 2fr; height: 1fr; } IncidentsView #side { width: 3fr; margin-left: 2; }
+    IncidentsView #lists { width: 2fr; height: 1fr; } IncidentsView #list { height: auto; max-height: 100%; min-height: 6; } IncidentsView #side { width: 3fr; }
     IncidentsView #detail { height: 1fr; }
+    IncidentsView #clean-words { height: auto; text-align: center; margin: 1 0; }
+    IncidentsView.clean #record { display: none; } IncidentsView #clean { display: none; } IncidentsView.clean #clean { display: block; }
     """
 
     def compose(self):
-        with Horizontal():
-            yield OptionList(id="list")
-            with Vertical(id="side"):
-                with VerticalScroll(id="detail", classes="panel"):
+        with Vertical(id="clean"):
+            yield EyeView(self.app.motion)
+            yield Static(id="clean-words")
+        with Horizontal(id="record", classes="split"):
+            with Vertical(id="lists"):
+                yield Listed(id="list", classes="section")
+                yield EyeView(self.app.motion, classes="aside")
+            with Vertical(id="side", classes="beside"):
+                with Reading(id="detail", classes="section"):
                     yield Static(id="words")
                 if self.me.can(accounts.SEE_BLACKBOX):
                     with Horizontal(classes="buttons"):
@@ -174,9 +115,14 @@ class IncidentsView(View):
 
     def update(self):
         box = self.query_one("#list", OptionList)
-        box.border_title = "Incidents"
+        heading(box, "Incidents")
         rows = self.app.store.incidents()
-        key = [(r["id"], r["closed"], r["state"], r["title"]) for r in rows]
+        self.set_class(not rows, "clean")
+        if not rows:
+            self.query_one("#clean-words", Static).update(Text("C L E A N   R E C O R D\n", self.p["accent"]).append(
+                "When something fails, the readings from before, during and after it are kept here.", self.p["dim"]))
+        room = max(16, box.size.width - 6)
+        key = [room, *((r["id"], r["closed"], r["state"], r["title"]) for r in rows)]
         if key == getattr(self, "key", None) and rows:
             return
         self.key = key
@@ -184,9 +130,10 @@ class IncidentsView(View):
         box.clear_options()
         for row in rows:
             state = "ok" if row["closed"] else row["state"]
-            words = Text(no_wrap=True, overflow="ellipsis")
-            words.append(f"{STATE_MARK[state]} ", self.p[STATE_COLOUR[state]]).append(f"{clock(row['opened'])}  ")
-            words.append(f"{engine.label(row['component'])}: {row['title']}")
+            words = Text().append(f"{STATE_MARK[state]} ", self.p[STATE_COLOUR[state]]).append("\n  ".join(textwrap.wrap(row["title"], room)) + "\n")
+            lasted = f"lasted {engine.length(row['closed'] - row['opened'])}" if row["closed"] else "still open"
+            about = f"{engine.label(row['component'])} · {clock(row['opened'])} · {lasted}"
+            words.append("\n".join("  " + line for line in textwrap.wrap(about, room)), self.p["dim"])
             box.add_option(Option(words, id=str(row["id"])))
         if rows:
             ids = [row["id"] for row in rows]
@@ -194,7 +141,7 @@ class IncidentsView(View):
         self.show(self.chosen())
 
     def arrive(self):
-        self.query_one("#list").focus()
+        self.query_one("#list" if self.app.store.incidents(1) else "#clean").focus()
 
     def chosen(self):
         box = self.query_one("#list", OptionList)
@@ -208,10 +155,8 @@ class IncidentsView(View):
         words, panel, p = self.query_one("#words", Static), self.query_one("#detail"), self.p
         found = self.app.store.incident(known) if known else None
         if found is None:
-            panel.border_title = "Clean record"
-            words.update(Text("No incidents yet. When something fails, the readings from before, during and after it are kept here.", p["dim"]))
             return
-        panel.border_title = f"Incident {found['id']}"
+        heading(panel, f"Incident {found['id']}")
         panel.border_subtitle = "seen by the server's own watcher" if found["origin"] != "here" else ""
         text = Text()
         text.append(f"{found['title']}\n", f"bold {p['text']}")
@@ -222,9 +167,12 @@ class IncidentsView(View):
             if found["cause"]:
                 text.append("\nLikely cause\n", p["accent"]).append(found["cause"] + "\n", p["text"])
             text.append("\nWhat to do\n", p["accent"]).append(found["advice"] + "\n", p["text"])
-        text.append("\nTimeline\n", p["accent"])
+        text.append("\nWhat happened\n", p["accent"])
+        marks = {"opened": ("■", "bad"), "changed": ("▲", "warn"), "closed": ("●", "ok")}
         for event in found["timeline"]:
-            text.append(f"  {time.strftime('%H:%M:%S', time.localtime(event['at']))}  ", p["dim"]).append(f"{event['kind']:<8} {event['words']}\n", p["text"])
+            mark, colour = marks.get(event["kind"], ("·", "dim"))
+            text.append(f"{time.strftime('%H:%M:%S', time.localtime(event['at']))}  ", p["dim"]).append(f"{mark} ", p[colour])
+            text.append(event["words"] + "\n", p["text"])
         if self.me.can(accounts.SEE_BLACKBOX):
             self.blackbox(text, found)
         words.update(text)
@@ -233,21 +181,25 @@ class IncidentsView(View):
         p, box, name = self.p, found["blackbox"], found["component"]
         before = sum(r["at"] < found["opened"] for r in box)
         text.append("\nBlack box  ", p["accent"]).append(f"{len(box)} reading{"" if len(box) == 1 else "s"}, {before} from before it began\n", p["dim"])
-        width = max(12, self.query_one("#detail").size.width - 26)
+        across = max(12, self.query_one("#detail").size.width - 34)
+        begin, end = (box[0]["at"], max(box[-1]["at"], box[0]["at"] + 60)) if box else (0, 1)
         bots = [name] if any(name in (r.get("bots") or {}) for r in box) else list((box[0].get("bots") or {}) if box else ())
         for bot in bots:
             for title, key, show in (("latency", "latency", "{:.0f} ms"), ("loop delay", "loop_ms", "{:.1f} ms"), ("database", "db_ms", "{:.0f} ms"), ("memory", "memory", None)):
-                values = [(r.get("bots") or {}).get(bot, {}).get(key) for r in box]
-                seen = [v for v in values if v is not None]
+                points = [(r["at"], (r.get("bots") or {}).get(bot, {}).get(key)) for r in box]
+                seen = [value for _, value in points if value is not None]
                 if seen:
                     worst = engine.size(max(seen)) if show is None else show.format(max(seen))
-                    text.append(f"  {title:<11}", p["dim"]).append(spark(values, width), p["accent"]).append(f" {worst} worst\n", p["dim"])
+                    lines = graphs.trace(graphs.spread(points, across * 2, begin, end, 120), across, 2, *graphs.scale(key, seen))
+                    text.append(f"{'':<12}{lines[0]}\n", p["accent"]).append(f"{title:<12}", p["dim"]).append(lines[1], p["accent"]).append(f"  worst {worst}\n", p["dim"])
+            if box and begin <= found["opened"] <= end:
+                text.append(" " * (12 + int((found["opened"] - begin) / (end - begin) * (across - 1))) + "╵ it began\n", p["bad"])
             lines = {tuple(line) for r in box for line in ((r.get("bots") or {}).get(bot, {}).get("log") or ())}
             near = sorted(line for line in lines if found["opened"] - 900 <= line[0] <= (found["closed"] or time.time()) + 120)[-12:]
             if near:
-                text.append(f"  {engine.label(bot)}'s log\n", p["dim"])
+                text.append(f"{engine.label(bot)}'s log\n", p["dim"])
             for at, level, said in near:
-                text.append(f"    {time.strftime('%H:%M:%S', time.localtime(at))} ", p["dim"])
+                text.append(f"  {time.strftime('%H:%M:%S', time.localtime(at))} ", p["dim"])
                 text.append(f"{said}\n", p["bad"] if level in ("ERROR", "CRITICAL") else p["warn"] if level == "WARNING" else p["text"])
 
     @on(Button.Pressed, "#export")
@@ -265,29 +217,34 @@ class IncidentsView(View):
 
 class DiagnosticsView(View):
     DEFAULT_CSS = """
+    DiagnosticsView VerticalScroll { scrollbar-size-vertical: 1; }
     DiagnosticsView VerticalScroll > * { margin-bottom: 1; }
-    DiagnosticsView #drills { height: 10; width: 2fr; } DiagnosticsView #drill { width: 3fr; margin-left: 2; min-height: 10; }
-    DiagnosticsView #row { height: auto; }
+    DiagnosticsView .split { height: auto; }
+    DiagnosticsView #map { width: 1fr; min-width: 40; } DiagnosticsView #trends { width: 1fr; }
+    DiagnosticsView #week { min-height: 4; }
+    DiagnosticsView #drills { height: auto; width: 1fr; } DiagnosticsView #drill { width: 1fr; }
     """
 
     def compose(self):
         with VerticalScroll():
-            yield Static(id="map", classes="panel")
-            yield Static(id="trends", classes="panel")
-            yield Static(id="releases", classes="panel")
+            with Horizontal(classes="split"):
+                yield Static(id="map", classes="section")
+                yield Static(id="trends", classes="section beside")
+            yield Static(id="releases", classes="section")
+            yield Static(id="week", classes="section")
             if self.me.can(accounts.DRILL):
-                with Horizontal(id="row"):
-                    yield OptionList(*(Option(words, id=key) for key, words in SimulatedSource.DRILLS.items()), id="drills")
-                    yield Static("Choose a fault and press Enter. It runs on pretend readings, so no bot is touched.", id="drill", classes="panel")
+                with Horizontal(classes="split"):
+                    yield OptionList(*(Option(words, id=key) for key, words in SimulatedSource.DRILLS.items()), id="drills", classes="section")
+                    yield Static("Choose a fault and press Enter. It runs on pretend readings, so no bot is touched.", id="drill", classes="section beside")
 
     def update(self):
-        self.query_one("#map", Static).border_title = "Dependency map"
+        heading(self.query_one("#map", Static), "Dependency map")
         self.query_one("#map", Static).update(self.map())
-        self.query_one("#trends", Static).border_title = "Early warnings"
-        self.query_one("#releases", Static).border_title = "Releases compared"
+        heading(self.query_one("#trends", Static), "Early warnings")
+        heading(self.query_one("#releases", Static), "Releases compared")
         if self.me.can(accounts.DRILL):
-            self.query_one("#drills").border_title = "Fire drills"
-            self.query_one("#drill").border_title = "What would happen"
+            heading(self.query_one("#drills"), "Fire drills")
+            heading(self.query_one("#drill"), "What would happen")
         self.run_worker(self.measure, thread=True, group="measure", exclusive=True, exit_on_error=False)
 
     def measure(self):
@@ -297,24 +254,60 @@ class DiagnosticsView(View):
         week = self.app.store.readings(now - 7 * 86_400, most=4000)
         releases = {bot: engine.compare_releases(week, bot) for bot in self.app.bots}
         up = {bot: engine.uptime(week, bot) for bot in self.app.bots}
-        self.app.call_from_thread(self.show, warnings, releases, up, len(week))
+        self.app.call_from_thread(self.show, warnings, releases, up, week)
 
-    def show(self, warnings, releases, up, count):
+    def on_resize(self):
+        self.call_after_refresh(self.update)
+
+    def graphs(self, week):
+        """Each bot's latency and memory over the week, side by side when there's room, and taller in a taller window."""
+        p, width, now = self.p, max(30, self.query_one("#week").size.width - 1), time.time()
+        beside, tall = width >= 100, 2 if self.size.height < 44 else 4
+        across = (width // 2 - 4 if beside else width) - 31
+        begin = max(now - 7 * 86_400, min((r["at"] for r in week), default=now - 3600))
+        blocks = []
+        for bot in self.app.bots:
+            for title, key, words in (("latency", "latency", lambda v: f"{v:.0f} ms"), ("memory", "memory", engine.size)):
+                points = [(r["at"], (r["bots"].get(bot) or {}).get(key) if r.get("reached") else None) for r in week]
+                seen = [value for _, value in points if value is not None]
+                lines = graphs.trace(graphs.spread(points, across * 2, begin, now, 900), across, tall, *graphs.scale(key, seen)) if seen else [graphs.GAP * across]
+                block = []
+                for row, line in enumerate(lines):
+                    name = engine.label(bot) if row == len(lines) - 2 else title if row == len(lines) - 1 else ""
+                    end = f"most {words(max(seen))}" if seen and row == 0 else f"least {words(min(seen))}" if seen and row == len(lines) - 1 else ""
+                    block.append(Text().append(f"{name:<15} ", p["text"] if name != title else p["dim"]).append(line, p["accent"]).append(f"  {end:<13}", p["dim"]))
+                blocks.append(block)
+        text = Text(no_wrap=True, overflow="crop")
+        for i in range(0, len(blocks), 2 if beside else 1):
+            for row in zip(*blocks[i:i + 2]) if beside else ((line,) for line in blocks[i]):
+                text.append_text(Text(" " * 8).join(row)).append("\n")
+            text.append("\n")
+        text.rstrip()
+        return text, engine.length(now - begin)
+
+    def show(self, warnings, releases, up, week):
         p, text = self.p, Text()
+        drawn, long = self.graphs(week)
+        heading(self.query_one("#week"), f"The last {long}")
+        self.query_one("#week", Static).update(drawn if week else Text("Readings appear here once there are some to show.", p["dim"]))
         for warning in warnings:
             text.append("▲ ", p["warn"]).append(warning["words"] + "\n", p["text"])
         if not warnings:
             text.append("Nothing is heading for trouble. ", p["text"]).append("Memory and disk are measured over the last twelve hours.", p["dim"])
         self.query_one("#trends", Static).update(text)
-        table = Table(box=None, expand=True, header_style=p["dim"], padding=(0, 1))
-        for title in ("Bot", "Release", "Seen", "Connected", "Latency", "Loop", "Database", "Memory", "Errors"):
-            table.add_column(title, justify="left" if title in ("Bot", "Release") else "right")
+        table = Table(box=None, expand=True, header_style=p["dim"], padding=(0, 1), pad_edge=False)
+        # A narrow window keeps the measures that say most.
+        shown = [title for title in ("Bot", "Release", "Seen", "Connected", "Latency", "Loop", "Database", "Memory", "Errors")
+                 if self.size.width >= 96 or title in ("Bot", "Release", "Connected", "Latency", "Memory") and (self.size.width >= 60 or title != "Bot")]
+        for title in shown:
+            table.add_column(title, justify="left" if title in ("Bot", "Release") else "right", no_wrap=True)
         for bot, versions in releases.items():
             for version, f in sorted(versions.items(), key=lambda item: -item[1]["last"])[:4]:
                 show = lambda key, words: "–" if f[key] is None else words.format(f[key])
-                table.add_row(Text(engine.label(bot), p["text"]), Text(version, p["accent"]), engine.length(f["last"] - f["first"]), f"{f['ready']:.1%}",
-                              show("latency", "{:.0f} ms"), show("loop_ms", "{:.1f} ms"), show("db_ms", "{:.0f} ms"),
-                              engine.size(f["memory"]) if f["memory"] else "–", show("errors", "{:.0f}"), style=p["text"])
+                cells = {"Bot": Text(engine.label(bot), p["text"]), "Release": Text(version, p["accent"]), "Seen": engine.length(f["last"] - f["first"]),
+                         "Connected": f"{f['ready']:.1%}", "Latency": show("latency", "{:.0f} ms"), "Loop": show("loop_ms", "{:.1f} ms"),
+                         "Database": show("db_ms", "{:.0f} ms"), "Memory": engine.size(f["memory"]) if f["memory"] else "–", "Errors": show("errors", "{:.0f}")}
+                table.add_row(*(cells[title] for title in shown), style=p["text"])
         box = self.query_one("#releases", Static)
         working = [f"{engine.label(bot)} {share:.2%}" for bot, share in up.items() if share is not None]
         box.border_subtitle = f"working this week: {', '.join(working)}" if working else ""
@@ -354,8 +347,10 @@ class DiagnosticsView(View):
     def practise(self, name):
         steps, p, text = recovery.drill(name), self.p, Text()
         colours = {"broken": "bad", "opened": "bad", "cause": "accent", "mended": "dim", "closed": "ok", "blackbox": "accent"}
+        room = max(20, self.query_one("#drill").size.width - 16)
         for seconds, kind, words in steps:
-            text.append(f"{seconds:>4}s  ", p["dim"]).append(f"{kind:<9}", p[colours.get(kind, "dim")]).append(words + "\n", p["text"])
+            text.append(f"{seconds:>4}s  ", p["dim"]).append(f"{kind:<9}", p[colours.get(kind, "dim")])
+            text.append(("\n" + " " * 16).join(textwrap.wrap(words, room)) + "\n", p["text"])
         self.app.call_from_thread(self.query_one("#drill", Static).update, text)
 
 
@@ -365,10 +360,10 @@ class Confirm(ModalScreen):
     BINDINGS = [("escape", "dismiss(False)", "Cancel")]
     DEFAULT_CSS = """
     Confirm { align: center middle; background: $background 70%; }
-    Confirm #box { width: 66; max-width: 95%; height: auto; background: $surface; border: heavy $warning; border-title-color: $warning;
-                   border-title-style: bold; padding: 1 2; }
+    Confirm #box { width: 66; max-width: 95%; height: auto; background: $surface; border: none; border-left: thick $warning; padding: 1 3; }
     Confirm #box > * { margin-bottom: 1; }
-    Confirm .buttons { height: auto; } Confirm Button { margin-right: 1; }
+    Confirm #title { color: $warning; text-style: bold; }
+    Confirm .buttons { height: auto; margin-bottom: 0; } Confirm Button { margin-right: 1; }
     """
 
     def __init__(self, title, lines, word=""):
@@ -376,9 +371,9 @@ class Confirm(ModalScreen):
         self.title_words, self.lines, self.word = title, lines, word
 
     def compose(self):
-        with Vertical(id="box") as box:
-            box.border_title = self.title_words
-            yield Static("\n".join(f"• {line}" for line in self.lines))
+        with Vertical(id="box"):
+            yield Static(self.title_words, id="title", markup=False)
+            yield Static("\n".join(f"• {line}" for line in self.lines), markup=False)
             if self.word:
                 yield Label(f"Type {self.word} to go ahead, or press Escape.")
                 yield Input(id="word", placeholder=self.word)
@@ -401,21 +396,23 @@ class Confirm(ModalScreen):
 
 class RecoveryView(View):
     DEFAULT_CSS = """
-    RecoveryView #parts { width: 24; height: 1fr; } RecoveryView #side { margin-left: 2; }
+    RecoveryView #lists { width: 2fr; height: 1fr; } RecoveryView #side { width: 5fr; } RecoveryView #parts { height: auto; }
     RecoveryView #said-box { height: 1fr; margin-top: 1; }
-    RecoveryView #plan { min-height: 4; margin-bottom: 1; }
+    RecoveryView #plan { min-height: 3; }
     """
 
     def compose(self):
         self.busy = False
-        with Horizontal():
-            yield OptionList(*(Option(engine.label(name), id=name) for name in self.app.bots), id="parts")
-            with Vertical(id="side"):
-                yield Static(id="plan", classes="panel")
+        with Horizontal(classes="split"):
+            with Vertical(id="lists"):
+                yield OptionList(*(Option(engine.label(name), id=name) for name in self.app.bots), id="parts", classes="section")
+                yield EyeView(self.app.motion, classes="aside")
+            with Vertical(id="side", classes="beside"):
+                yield Static(id="plan", classes="section")
                 with Horizontal(classes="buttons"):
                     for key, tool in recovery.TOOLS.items():
                         yield Button(tool.title, id=f"tool-{key}")
-                with VerticalScroll(id="said-box", classes="panel"):
+                with VerticalScroll(id="said-box", classes="section"):
                     yield Static(id="log")
 
     def on_mount(self):
@@ -435,15 +432,15 @@ class RecoveryView(View):
         if not self.query("#log"):
             return  # still being built
         name, p = self.bot(), self.p
-        self.query_one("#parts").border_title = "Part"
-        self.query_one("#said-box").border_title = "Log"
+        heading(self.query_one("#parts"), "Part")
+        heading(self.query_one("#said-box"), "Log")
         health = self.app.watcher.health.get(name)
         usable = self.app.tools.available(name) if self.app.tools else ()
         for key in recovery.TOOLS:
             button = self.query_one(f"#tool-{key}", Button)
             button.display, button.disabled = key in usable, self.busy
         panel, text = self.query_one("#plan", Static), Text()
-        panel.border_title = f"Repair plan for {engine.label(name)}"
+        heading(panel, f"Repair plan for {engine.label(name)}")
         if not usable:
             text.append("There are no recovery tools here. They need the operator's console settings, or a self-hosted bot's folder.", p["dim"])
         elif health is None:
@@ -469,7 +466,7 @@ class RecoveryView(View):
 
     def confirmed(self, bot, tool, yes):
         if yes and not self.busy:
-            self.busy = True
+            self.busy = self.app.repairing = True
             self.update()
             self.app.store.audit(self.me.name, f"{tool.key} {bot}")
             self.run_worker(partial(self.work, bot, tool), thread=True, exit_on_error=False)
@@ -499,7 +496,7 @@ class RecoveryView(View):
         self.query_one("#said-box", VerticalScroll).scroll_end(animate=False)
 
     def finished(self):
-        self.busy = False
+        self.busy = self.app.repairing = False
         self.update()
 
 
@@ -509,15 +506,17 @@ class SetupView(View):
     STEPS = ("folder", "token", "lastfm", "dashboard", "music", "review", "start")
     TITLES = ("Folder", "Discord bot", "Last.fm", "Dashboard", "Music", "Review", "Install and start")
     DEFAULT_CSS = """
-    SetupView #rail { width: 24; height: auto; } SetupView #card { margin-left: 2; padding: 1 2; width: 1fr; height: 1fr; }
+    SetupView #rail { height: auto; margin-bottom: 1; } SetupView #card { height: 1fr; padding: 1 2 0 2; }
+    SetupView #card > * { max-width: 92; }
+    SetupView .aside { width: 4fr; margin: 0 0 0 4; } SetupView #card { width: 6fr; }
     SetupView Input { margin-bottom: 1; } SetupView #help { margin-bottom: 1; }
     """
 
     def compose(self):
         self.at, self.busy, self.answers, self.kept, self.started = 0, False, wizard.Answers(), None, False
-        with Horizontal():
-            yield Static(id="rail", classes="panel")
-            with VerticalScroll(id="card", classes="panel", can_focus=False):
+        yield Static(id="rail")
+        with Horizontal(classes="split"):
+            with VerticalScroll(id="card", classes="section", can_focus=False):
                 yield Static(id="help")
                 yield Label(id="one-label")
                 yield Input(id="one")
@@ -530,6 +529,7 @@ class SetupView(View):
                     yield Button("Open the page", id="page")
                     yield Button("Undo the settings", id="undo")
                 yield Static(id="said", classes="said")
+            yield EyeView(self.app.motion, classes="aside")
 
     def on_mount(self):
         self.draw()
@@ -543,12 +543,16 @@ class SetupView(View):
 
     def rail(self):
         p, text = self.p, Text()
+        full = self.size.width >= sum(len(title) + 6 for title in self.TITLES)
         for i, title in enumerate(self.TITLES):
-            mark, colour = ("✓", "ok") if i < self.at else ("▶", "accent") if i == self.at else ("·", "dim")
-            text.append(f"{mark} {title}\n", p[colour])
-        text.rstrip()
-        self.query_one("#rail", Static).border_title = "Setup"
+            mark, colour = ("●", "ok") if i < self.at else ("◉", "accent") if i == self.at else ("○", "dim")
+            text.append(" ─ " if i else "", p["ok"] if 0 < i <= self.at else p["line"]).append(mark, p[colour])
+            if full or i == self.at:
+                text.append(f" {title}", ("bold " if i == self.at else "") + p[colour])
         self.query_one("#rail", Static).update(text)
+
+    def on_resize(self):
+        self.rail()
 
     def draw(self):
         step = self.STEPS[self.at]
@@ -581,7 +585,7 @@ class SetupView(View):
                      "The download is a few hundred megabytes at most and can take several minutes.")
             button = "Install and start"
             self.page = wizard.invite(self.answers.bot) if self.answers.bot else None
-        self.query_one("#card").border_title = f"{self.at + 1} of {len(self.STEPS)}: {self.TITLES[self.at]}"
+        heading(self.query_one("#card"), f"{self.at + 1} of {len(self.STEPS)}: {self.TITLES[self.at]}")
         self.query_one("#help", Static).update(words)
         for name, part in (("one", one), ("two", two)):
             field, label = self.query_one(f"#{name}", Input), self.query_one(f"#{name}-label", Label)
@@ -720,27 +724,30 @@ class SetupView(View):
 
 class AccountsView(View):
     DEFAULT_CSS = """
-    AccountsView #people { width: 2fr; height: 1fr; } AccountsView #side { width: 3fr; margin-left: 2; }
-    AccountsView #audit { height: 1fr; margin-top: 1; } AccountsView Select { margin-bottom: 1; }
+    AccountsView #lists { width: 2fr; height: 1fr; } AccountsView #people { height: auto; max-height: 100%; } AccountsView #side { width: 3fr; }
+    AccountsView .section { margin-bottom: 1; } AccountsView #audit { height: 1fr; min-height: 4; margin-bottom: 0; }
+    AccountsView #side Input { margin-bottom: 1; }
     """
 
     def compose(self):
         self.busy = False
-        with Horizontal():
-            yield OptionList(id="people")
-            with Vertical(id="side"):
-                yield Label("Role for the chosen account")
-                yield Select([(role.capitalize(), role) for role in accounts.ROLES], id="role", allow_blank=False)
-                with Horizontal(classes="buttons"):
-                    yield Button("Save role", id="save")
-                    yield Button("Turn off", id="toggle")
-                yield Label("New account")
-                yield Input(placeholder="Name", id="name", max_length=32)
-                yield Input(placeholder="First password, at least 10 characters", password=True, id="password", max_length=256)
-                with Horizontal(classes="buttons"):
-                    yield Button("Add account", id="add")
+        with Horizontal(classes="split"):
+            with Vertical(id="lists"):
+                yield OptionList(id="people", classes="section")
+                yield EyeView(self.app.motion, classes="aside")
+            with Vertical(id="side", classes="beside"):
+                with Vertical(id="chosen", classes="section"):
+                    yield Select([(role.capitalize(), role) for role in accounts.ROLES], id="role", allow_blank=False, compact=True)
+                    with Horizontal(classes="buttons"):
+                        yield Button("Save role", id="save")
+                        yield Button("Turn off", id="toggle")
+                with Vertical(id="new", classes="section"):
+                    yield Input(placeholder="Name", id="name", max_length=32)
+                    yield Input(placeholder="First password, at least 10 characters", password=True, id="password", max_length=256)
+                    with Horizontal(classes="buttons"):
+                        yield Button("Add account", id="add")
                 yield Static(classes="said")
-                with VerticalScroll(id="audit", classes="panel"):
+                with VerticalScroll(id="audit", classes="section"):
                     yield Static(id="audit-words")
 
     def arrive(self):
@@ -748,7 +755,8 @@ class AccountsView(View):
 
     def update(self):
         box, people = self.query_one("#people", OptionList), self.app.accounts.everyone()
-        box.border_title = "Accounts"
+        heading(box, "Accounts")
+        heading(self.query_one("#new"), "New account")
         if people != getattr(self, "people", None):
             at, self.people = box.highlighted or 0, people
             box.clear_options()
@@ -763,7 +771,7 @@ class AccountsView(View):
         text = Text()
         for row in self.app.store.audits(40):
             text.append(f"{clock(row['at']):>12}  ", self.p["dim"]).append(f"{row['account']}: ", self.p["accent"]).append(row["action"] + "\n", self.p["text"])
-        self.query_one("#audit").border_title = "Who did what"
+        heading(self.query_one("#audit"), "Who did what")
         self.query_one("#audit-words", Static).update(text)
 
     def person(self):
@@ -773,6 +781,7 @@ class AccountsView(View):
     @on(OptionList.OptionHighlighted, "#people")
     def moved(self):
         if person := self.person():
+            heading(self.query_one("#chosen"), f"{person['name']}'s role")
             self.query_one("#role", Select).value = person["role"]
             self.query_one("#toggle", Button).label = "Turn on" if person["disabled"] else "Turn off"
 
@@ -813,47 +822,61 @@ class AccountsView(View):
 
 class SettingsView(View):
     DEFAULT_CSS = """
-    SettingsView .pair { height: auto; } SettingsView .pair > Vertical { width: 1fr; height: auto; margin-right: 2; }
-    SettingsView #history { height: 1fr; min-height: 5; margin-top: 1; } SettingsView Checkbox { background: $background; border: none; padding: 0; }
-    SettingsView Label { margin-top: 1; }
+    SettingsView VerticalScroll { scrollbar-size-vertical: 1; }
+    SettingsView .pair { height: auto; } SettingsView .pair > Vertical { width: 1fr; height: auto; margin-right: 4; }
+    SettingsView #limits .pair { layout: grid; grid-size: 2; grid-rows: 2; grid-gutter: 1 0; }
+    SettingsView #restore { margin-left: 2; }
+    SettingsView .section { margin-bottom: 1; padding: 1 2 0 2; } SettingsView #film { margin-top: 1; }
+    SettingsView #history { height: auto; max-height: 14; padding: 0; }
+    SettingsView #page { width: 6fr; } SettingsView .aside { width: 4fr; margin: 0 0 0 4; }
     """
     MOTION = (("Full", "full"), ("Calm: nothing shakes, flashes or flies", "calm"))
     LIMITS = (("latency_ms", "Slow Discord (ms)"), ("db_ms", "Slow database (ms)"), ("errors", "Errors in ten minutes"))
 
     def compose(self):
         s, owner = self.app.settings, self.me.can(accounts.SETTINGS)
-        with Horizontal(classes="pair"):
-            with Vertical():
-                yield Label("Theme")
-                yield Select([(p["name"], key) for key, p in PALETTES.items()], value=s["theme"], allow_blank=False, id="theme")
-            with Vertical():
-                yield Label("Motion")
-                yield Select(self.MOTION, value=s["motion"], allow_blank=False, id="motion")
-        yield Checkbox("Play the boot sequence", s["film"], id="film")
-        yield Checkbox("Ring the terminal's bell for a new incident", s["bell"], id="bell")
-        if owner:
-            with Horizontal(classes="pair"):
-                with Vertical():
-                    yield Label("Seconds between readings")
-                    yield Input(str(s["every"]), type="integer", id="every")
-                for key, title in self.LIMITS:
-                    with Vertical():
-                        yield Label(title)
-                        yield Input(str(self.app.watcher.limits[key]), type="integer", id=key)
-            with Horizontal(classes="buttons"):
-                yield Button("Save limits", variant="primary", id="save")
-                yield Button("Change my password", id="password")
-                yield Button("Go back to the chosen version", id="restore")
-            yield OptionList(id="history")
-        yield Static(classes="said")
+        with Horizontal(classes="split"):
+            with VerticalScroll(id="page", can_focus=False):
+                with Vertical(id="look", classes="section"):
+                    with Horizontal(classes="pair"):
+                        with Vertical():
+                            yield Label("Theme")
+                            yield Select([(p["name"], key) for key, p in PALETTES.items()], value=s["theme"], allow_blank=False, id="theme", compact=True)
+                        with Vertical():
+                            yield Label("Motion")
+                            yield Select(self.MOTION, value=s["motion"], allow_blank=False, id="motion", compact=True)
+                    yield Checkbox("Play the boot sequence", s["film"], id="film", compact=True)
+                    yield Checkbox("Ring the terminal's bell for a new incident", s["bell"], id="bell", compact=True)
+                if owner:
+                    with Vertical(id="limits", classes="section"):
+                        with Horizontal(classes="pair"):
+                            with Vertical():
+                                yield Label("Seconds between readings")
+                                yield Input(str(s["every"]), type="integer", id="every")
+                            for key, title in self.LIMITS:
+                                with Vertical():
+                                    yield Label(title)
+                                    yield Input(str(self.app.watcher.limits[key]), type="integer", id=key)
+                        with Horizontal(classes="buttons"):
+                            yield Button("Save limits", variant="primary", id="save")
+                            yield Button("Change my password", id="password")
+                    yield OptionList(id="history", classes="section")
+                    with Horizontal(classes="buttons"):
+                        yield Button("Go back to the chosen version", id="restore")
+                yield Static(classes="said")
+            yield EyeView(self.app.motion, classes="aside")
 
     def on_mount(self):
         self.ready = True
+        for name, title in (("#look", "Look and sound"), ("#limits", "Watching")):
+            for section in self.query(name):
+                heading(section, title)
 
     def update(self):
         for box in self.query("#history"):
-            box.border_title = "Earlier settings"
+            heading(box, "Earlier settings")
             history = self.app.store.settings_history()
+            box.display = self.query_one("#restore").display = bool(history)
             if [h["id"] for h in history] != getattr(self, "versions", None):
                 self.versions = [h["id"] for h in history]
                 box.clear_options()

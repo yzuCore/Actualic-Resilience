@@ -10,7 +10,7 @@ It's a separate program with its own database. If Resilience stops, the bots don
 
 The checks in the startup film are real ones, and any key skips it. This is what it opens on, here with a pretend server:
 
-![Resilience's overview, with the machine eye and the health of the server, bots and music node](assets/resilience-overview.png)
+![Resilience's overview: the machine eye, wired to live readings from the server, both bots and the music node](assets/resilience-overview.png)
 
 ## Start it
 
@@ -33,7 +33,23 @@ Then open `apps\Resilience.bat`, or run `python -m resilience`. The first time, 
 | `python -m resilience drill freeze` | Practises a fault on pretend readings |
 | `python -m resilience --simulate` | The app on a pretend server. `--fault leak` starts it with a fault |
 
-`--calm` turns off the film, shaking and flashing. The web panel follows your system's reduced motion setting.
+`--calm` turns off the film and keeps everything still. The web panel follows your system's reduced motion setting.
+
+## Reading the eye
+
+The eye shows how everything is doing before you've read a word, and it's the same on every screen.
+
+| Mood | What you see |
+| --- | --- |
+| Healthy | Violet and unhurried. It looks around and blinks |
+| Degraded | Amber, half closed, and it keeps glancing at the part that's struggling |
+| Critical | Red and clenched. It stares at the part that's down, and that part's wire is broken |
+| Recovering | Green, opening again. It stays like this for a minute and a half, until the repair has lasted |
+| Disconnected | Grey and searching from side to side. The readings stopped, so it won't guess |
+
+The menu is along the top. Use the number keys, click it, or press Escape and use the arrow keys. F1 lists every key.
+
+It fits the window it's given. A small one drops the eye before it drops a reading.
 
 ## What it watches
 

@@ -1,7 +1,7 @@
 """The four looks: Dark, Light, Deep Black and Deep Purple.
 
-Text colours meet WCAG AA (4.5:1) on every surface they're used on; tests/test_themes.py checks it. The machine
-eye always keeps its own dark window, like an instrument set into the panel.
+Text colours meet WCAG AA (4.5:1) on every surface they're used on; tests/test_app.py checks it. The machine eye
+is drawn straight on the background, and printed in ink instead of light where that background is pale.
 """
 
 from textual.theme import Theme
@@ -30,6 +30,12 @@ STATE_COLOUR = {"ok": "ok", "paused": "accent", "unknown": "off", "degraded": "w
 STATE_WORD = {"ok": "HEALTHY", "paused": "PAUSED", "unknown": "NO SIGNAL", "degraded": "DEGRADED", "down": "DOWN"}
 # Shapes as well as colours, so a state never depends on telling red from green.
 STATE_MARK = {"ok": "●", "paused": "◆", "unknown": "○", "degraded": "▲", "down": "■", "warn": "▲", "bad": "■", "off": "○"}
+
+# The mood of everything together, which the eye, the header and the overview share (engine.mood works it out).
+MOOD_COLOUR = {"healthy": "ok", "paused": "accent", "waiting": "off", "degraded": "warn", "critical": "bad", "recovering": "ok", "disconnected": "off"}
+MOOD_WORD = {"healthy": "Healthy", "paused": "Paused", "waiting": "Waking up", "degraded": "Degraded", "critical": "Critical",
+             "recovering": "Recovering", "disconnected": "No signal"}
+MOOD_MARK = {"healthy": "●", "paused": "◆", "waiting": "○", "degraded": "▲", "critical": "■", "recovering": "◐", "disconnected": "○"}
 
 
 def theme(key):

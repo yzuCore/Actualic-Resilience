@@ -3,7 +3,6 @@
 from functools import partial
 import os
 import platform
-import sys
 import time
 
 import textual
@@ -20,7 +19,7 @@ from ..accounts import Refused
 from ..art.boot import HOLD, Boot
 from ..watcher import Busy
 from .picture import EyeView, Picture, cell_aspect
-from .themes import STATE_COLOUR, STATE_MARK
+from .themes import STATE_MARK
 
 CHECKS = ("database", "watcher", "server", "production", "beta", "music", "history", "accounts")
 SMALLEST = (64, 20)  # below this the film is only a smear, so the checks are listed instead
@@ -173,17 +172,21 @@ class SignInScreen(Screen):
 
     BINDINGS = [Binding("escape", "back", "Back"), Binding("f2", "toggle_code", "Use a recovery code"), Binding("ctrl+q", "app.quit", "Quit")]
     DEFAULT_CSS = """
-    SignInScreen { layers: eye card; align: center middle; background: #0b0a0f; }
+    SignInScreen { layout: horizontal; background: $background; }
+    SignInScreen EyeView { width: 1fr; height: 1fr; }
+    SignInScreen #door { width: 58; height: 1fr; align: left middle; }
+    SignInScreen #card { width: 1fr; height: auto; max-height: 100%; padding: 1 4 1 2; scrollbar-size-vertical: 1; }
+    SignInScreen #brand { height: auto; margin-bottom: 1; }
     SignInScreen #form { height: auto; }
-    SignInScreen EyeView { layer: eye; width: 100%; height: 100%; }
-    SignInScreen #card { layer: card; width: 58; max-width: 96%; height: auto; max-height: 96%; background: $surface; border: heavy $edge; padding: 1 3;
-                         border-title-color: $accent; border-title-style: bold; border-subtitle-color: $dim; }
     SignInScreen Label { color: $dim; margin-top: 1; }
-    SignInScreen Input { background: $background; color: $ink; border: tall $line; }
-    SignInScreen Input:focus { border: tall $accent; }
     SignInScreen #words { color: $ink; }
     SignInScreen #said { color: $error; margin-top: 1; min-height: 1; }
-    SignInScreen Button { width: 100%; margin-top: 1; }
+    SignInScreen #go { width: 100%; }
+    SignInScreen.tall { layout: vertical; align: center top; }
+    SignInScreen.tall #door { width: 100%; max-width: 64; height: auto; max-height: 60%; }
+    SignInScreen.tall #card { padding: 0 3 1 3; }
+    SignInScreen.small EyeView { display: none; }
+    SignInScreen.small #door { width: 100%; height: 1fr; max-height: 100%; }
     SignInScreen #codes { color: $accent; margin: 1 0; text-align: center; text-style: bold; }
     """
 
@@ -193,7 +196,8 @@ class SignInScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield EyeView(self.app.motion)
-        with VerticalScroll(id="card", can_focus=False):
+        with Vertical(id="door"), VerticalScroll(id="card", can_focus=False):
+            yield Static(id="brand")
             yield Static(id="words")
             with Vertical(id="form"):
                 yield Label("Name", id="name-label")
@@ -206,15 +210,16 @@ class SignInScreen(Screen):
             yield Static(id="said")
             yield Button("Sign in", variant="primary", id="go")
 
+    def on_resize(self, event):
+        width, height = event.size
+        self.set_class(width < 100 and height >= 34, "tall")
+        self.set_class(width < 100 and height < 34, "small")
+
     def on_mount(self):
-        eye = self.query_one(EyeView)
-        eye.state = engine.overall(self.app.watcher.health) if self.app.watcher and self.app.watcher.health else "unknown"
         self.set_mode("renew" if self.renew else "create" if self.app.accounts.empty() else "sign-in")
 
     def set_mode(self, mode):
         self.mode = mode
-        card = self.query_one("#card")
-        card.border_title = "ACTUALIC RESILIENCE"
         title, words, button = {
             "create": ("owner setup", "Nobody owns this yet. Make the owner's account.\nIt guards the app; your files are only as safe as this computer.", "Create account"),
             "sign-in": ("sign in", "Sign in to carry on. F2 uses a recovery code.", "Sign in"),
@@ -222,7 +227,8 @@ class SignInScreen(Screen):
             "renew": ("new password", "Choose a new password. Your old recovery codes stop working.", "Save password"),
             "codes": ("recovery codes", "Keep these somewhere safe. Each one lets you in once if you forget your password, and they won't be shown again.", "I've saved them"),
         }[mode]
-        card.border_subtitle = title
+        p = self.app.palette
+        self.query_one("#brand", Static).update(Text("ACTUALIC\n", p["dim"]).append("R E S I L I E N C E\n", f"bold {p['text']}").append(title, p["accent"]))
         self.query_one("#words", Static).update(words)
         self.query_one("#go", Button).label = button
         self.query_one("#form").display = mode != "codes"
