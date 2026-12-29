@@ -212,7 +212,14 @@ class OverviewView(View):
         self.set_class(width < 40 or (width < 76 and height < 26) or height < 9, "bare")
         self.call_after_refresh(self.update)
 
+    def whole(self):
+        """False while closing, when parts are removed one at a time but a last frame can still be due."""
+        return self.is_attached and all(self.query(f"#{name}") for name in ("stage", "readouts", "timeline", *(
+            f"part-{part}" for part in ("server", *self.app.bots, "music"))))
+
     def update(self):
+        if not self.whole():
+            return
         watcher, stage = self.app.watcher, self.query_one(Stage)
         reading, health, p = watcher.reading, watcher.health, self.p
         stage.words = self.sentence()
@@ -247,8 +254,8 @@ class OverviewView(View):
 
     def headings(self, names):
         """The row each part's heading is on now, seen from the stage, with its state."""
-        if not self.is_attached or not self.query(Stage):
-            return []  # a last frame can be due while the app is closing
+        if not self.whole():
+            return []
         stage, health = self.query_one(Stage).region, self.app.watcher.health
         rows = [(self.query_one(f"#part-{name}").region.y, health[name].state if name in health else "unknown") for name in names]
         return [(y - stage.y, state) for y, state in rows if stage.y <= y < stage.bottom]

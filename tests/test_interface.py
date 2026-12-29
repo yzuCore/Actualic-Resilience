@@ -122,9 +122,24 @@ class WindowTests(DrivenCase):
             view = app.screen.query_one(OverviewView)
             for size, stacked, bare in (((60, 40), True, False), ((38, 12), True, True), ((150, 42), False, False)):
                 await pilot.resize_terminal(*size)
-                await self.quiet(pilot)
-                self.assertEqual((view.has_class("stacked"), view.has_class("bare")), (stacked, bare))
-                self.assertEqual(app.screen.query_one(Stage).display, not bare)
+                await self.until(pilot, lambda: (view.has_class("stacked"), view.has_class("bare")) == (stacked, bare))
+                await self.until(pilot, lambda: app.screen.query_one(Stage).display is not bare)
+
+        self.drive(work)
+
+    def test_a_last_frame_while_closing_does_no_harm(self):
+        async def work(app, pilot):
+            await self.sign_in(app, pilot)
+            await self.quiet(pilot)
+            view, stage = app.screen.query_one(OverviewView), app.screen.query_one(Stage)
+            self.assertIn("server", stage.names)
+            # Closing removes the parts one at a time, and the eye can still draw in between.
+            await view.query_one("#part-server").remove()
+            stage.tick()
+            view.update()
+            await view.query_one("#floor").remove()
+            view.update()
+            self.assertEqual(view.headings(["server"]), [])
 
         self.drive(work)
 
