@@ -71,7 +71,7 @@ class AppTests(StoreCase):
             app.screen.go()
             await self.until(pilot, lambda: app.screen.mode == "codes")
             app.screen.go()
-            await self.until(pilot, lambda: isinstance(app.screen, MainScreen))
+            await self.until(pilot, lambda: self.settled(app))
             self.assertEqual(app.account.role, "owner")
 
         self.drive(work, account=False)
