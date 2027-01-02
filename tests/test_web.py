@@ -4,11 +4,12 @@ import asyncio
 import json
 from pathlib import Path
 import re
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from aiohttp import CookieJar
+from aiohttp import ClientConnectionError, CookieJar
 from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.web import HTTPServiceUnavailable
 
 from resilience.accounts import ROLES, Accounts
 from resilience.web.server import FILES, STATIC, Panel
@@ -187,6 +188,45 @@ class DiscordTests(PanelTests):
                 self.assertEqual(again, 403)
 
         self.visit(work, **self.options())
+
+    def test_a_sign_in_survives_the_token_not_being_given_back(self):
+        class Answer:
+            def __init__(self, status, said=None, problem=None):
+                self.status, self.said, self.problem = status, said, problem
+
+            async def __aenter__(self):
+                if self.problem:
+                    raise self.problem
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def json(self):
+                return self.said
+
+        person, revoked = {"id": "123456789012345678", "global_name": "Someone"}, []
+
+        def discord(who, problem):
+            def post(url, **_):
+                if url.endswith("/revoke"):
+                    revoked.append(url)
+                    return Answer(200, problem=problem)
+                return Answer(200, {"access_token": "token"})
+
+            session = MagicMock()
+            session.__aenter__ = AsyncMock(return_value=MagicMock(post=post, get=lambda *_, **__: who))
+            session.__aexit__ = AsyncMock(return_value=False)
+            return patch("resilience.web.server.aiohttp.ClientSession", return_value=session)
+
+        panel = Panel(self.store, "http://127.0.0.1:1", **self.options())
+        for problem in (None, ClientConnectionError(), TimeoutError()):
+            with self.subTest(problem=type(problem).__name__), discord(Answer(200, person), problem):
+                self.assertEqual(asyncio.run(panel.ask_discord("x")), ("123456789012345678", "Someone"))
+        # A sign-in Discord didn't confirm still fails, and the token is still given back.
+        with discord(Answer(500), ClientConnectionError()), self.assertRaises(HTTPServiceUnavailable):
+            asyncio.run(panel.ask_discord("x"))
+        self.assertEqual(len(revoked), 4)
 
     def test_a_sign_in_started_elsewhere_is_refused(self):
         async def work(panel, client):

@@ -5,6 +5,7 @@ Recovery tools are left out on purpose: nothing a browser can be tricked into se
 """
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import os
@@ -332,9 +333,11 @@ class Panel:
                 async with http.get("https://discord.com/api/v10/users/@me", headers={"Authorization": "Bearer " + token}) as answer:
                     user = await answer.json() if answer.status == 200 else {}
             finally:
-                async with http.post("https://discord.com/api/v10/oauth2/token/revoke", data={
-                        "token": token, "token_type_hint": "access_token", "client_id": client, "client_secret": secret}):
-                    pass
+                # Tidying up only: a problem here must not undo a sign-in Discord has already confirmed.
+                with contextlib.suppress(OSError, aiohttp.ClientError, TimeoutError):
+                    async with http.post("https://discord.com/api/v10/oauth2/token/revoke", timeout=aiohttp.ClientTimeout(total=4), data={
+                            "token": token, "token_type_hint": "access_token", "client_id": client, "client_secret": secret}):
+                        pass
         if not str(user.get("id", "")).isdecimal():
             raise web.HTTPServiceUnavailable(text="Discord didn't say who signed in. Try again.")
         return user["id"], str(user.get("global_name") or user.get("username") or "member")
